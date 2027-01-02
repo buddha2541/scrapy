@@ -1,94 +1,69 @@
-diff --git a/scrapy/utils/curl.py b/scrapy/utils/curl.py
-index f040134..2afa44c 100644
---- a/scrapy/utils/curl.py
-+++ b/scrapy/utils/curl.py
-@@ -3,6 +3,7 @@ from __future__ import annotations
- import argparse
- import re
+diff --git a/scrapy/extensions/spiderstate.py b/scrapy/extensions/spiderstate.py
+index e1cefd3..bd26578 100644
+--- a/scrapy/extensions/spiderstate.py
++++ b/scrapy/extensions/spiderstate.py
+@@ -1,8 +1,10 @@
+ from __future__ import annotations
+ 
++import os
+ import pickle
  import warnings
-+from http.cookies import CookieError
- from http.cookies import SimpleCookie
- from shlex import quote, split
- from typing import TYPE_CHECKING, Any, NoReturn
-@@ -46,6 +47,27 @@ curl_parser.add_argument("-d", "--data", "--data-raw", dest="data", action=DataA
- curl_parser.add_argument("-u", "--user", dest="auth")
+ from pathlib import Path
++from tempfile import NamedTemporaryFile
+ from typing import TYPE_CHECKING, Self
  
+ from scrapy import Spider, signals
+@@ -40,9 +42,19 @@ class SpiderState:
+             spider.state = {}
  
-+def _parse_cookie_pairs(cookie_header: str) -> dict[str, str]:
-+    """Parse curl cookie pairs without discarding values rejected by SimpleCookie."""
-+    cookies: dict[str, str] = {}
-+    for pair in cookie_header.split(";"):
-+        name, separator, value = pair.strip().partition("=")
-+        name = name.strip()
-+        if not separator or not name:
-+            continue
-+
-+        # Keep SimpleCookie's normal handling of valid quoted values, while
-+        # preserving raw values (including spaces and JSON quotes) on failure.
-+        parsed = SimpleCookie()
+     def _persist_state(self, spider: Spider) -> None:
+-        with Path(self.statefn).open("wb") as f:
+-            assert hasattr(spider, "state")
+-            pickle.dump(spider.state, f, protocol=4)
++        state_path = Path(self.statefn)
++        temp_path: Path | None = None
 +        try:
-+            parsed.load(pair)
-+        except CookieError:
-+            pass
-+        morsel = parsed.get(name)
-+        cookies[name] = morsel.value if morsel is not None else value.strip()
-+    return cookies
++            with NamedTemporaryFile(
++                mode="wb", dir=state_path.parent, prefix=f".{state_path.name}.", delete=False
++            ) as f:
++                temp_path = Path(f.name)
++                assert hasattr(spider, "state")
++                pickle.dump(spider.state, f, protocol=4)
++            os.replace(temp_path, state_path)
++        finally:
++            if temp_path is not None:
++                temp_path.unlink(missing_ok=True)
+ 
+     async def _spider_opened(self, spider: Spider) -> None:
+         self._load_state(spider)
+diff --git a/tests/test_spiderstate.py b/tests/test_spiderstate.py
+index 0a53fdb..f016b18 100644
+--- a/tests/test_spiderstate.py
++++ b/tests/test_spiderstate.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ from datetime import UTC, datetime
++from threading import Lock
+ from typing import TYPE_CHECKING, Any
+ 
+ import pytest
+@@ -93,3 +94,18 @@ async def test_spider_state_saving_signal_fires(tmp_path: Path) -> None:
+     await ss._spider_closed(spider)
+ 
+     assert saving_calls == [{"key": "value"}]
 +
 +
- safe_to_ignore_arguments = [
-     ["--compressed"],
-     # `--compressed` argument is not safe to ignore, but it's included here
-@@ -75,8 +97,7 @@ def _parse_headers_and_cookies(
-             continue
-         name = name.strip()
-         if name.title() == "Cookie":
--            for name, morsel in SimpleCookie(val or "").items():
--                cookies[name] = morsel.value
-+            cookies.update(_parse_cookie_pairs(val or ""))
-         else:
-             headers.append((name, val))
- 
-@@ -85,8 +106,7 @@ def _parse_headers_and_cookies(
-         # Scrapy will only support key-value pairs.
-         if "=" not in cookie_param:
-             continue
--        for name, morsel in SimpleCookie(cookie_param).items():
--            cookies[name] = morsel.value
-+        cookies.update(_parse_cookie_pairs(cookie_param))
- 
-     if parsed_args.auth:
-         user, _, password = parsed_args.auth.partition(":")
-diff --git a/tests/test_utils_curl.py b/tests/test_utils_curl.py
-index 17809ad..905c86e 100644
---- a/tests/test_utils_curl.py
-+++ b/tests/test_utils_curl.py
-@@ -111,6 +111,29 @@ class TestCurlToRequestKwargs:
-         }
-         self._test_command(curl_command, expected_result)
- 
-+    @pytest.mark.parametrize(
-+        "cookie_option",
-+        [
-+            "-b 'sid=abc; prefs={\"theme\":\"dark\"}; lang=en'",
-+            "-H 'Cookie: sid=abc; prefs={\"theme\":\"dark\"}; lang=en'",
-+            "-b 'sid=abc; city=New York; lang=en'",
-+        ],
-+    )
-+    def test_get_cookie_with_quotes_or_spaces(self, cookie_option):
-+        curl_command = f"curl 'https://example.com/' {cookie_option}"
-+        expected_result = {
-+            "method": "GET",
-+            "url": "https://example.com/",
-+            "cookies": {
-+                "sid": "abc",
-+                "prefs": '{"theme":"dark"}',
-+                "lang": "en",
-+            }
-+            if "prefs=" in cookie_option
-+            else {"sid": "abc", "city": "New York", "lang": "en"},
-+        }
-+        self._test_command(curl_command, expected_result)
++def test_failed_state_serialization_preserves_previous_state(tmp_path: Path) -> None:
++    spider = Spider(name="default")
++    ss = SpiderState(str(tmp_path))
 +
-     def test_get_cookie_file_option(self):
-         # curl reads cookies from a file when the value is not a key-value
-         # pair; Scrapy ignores it.
++    spider.state = {"last_page": 250}
++    ss._persist_state(spider)
++
++    spider.state = {"last_page": 500, "lock": Lock()}
++    with pytest.raises(TypeError, match="cannot pickle"):
++        ss._persist_state(spider)
++
++    ss._load_state(spider)
++    assert spider.state == {"last_page": 250}
