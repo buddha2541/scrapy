@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -93,3 +94,18 @@ async def test_spider_state_saving_signal_fires(tmp_path: Path) -> None:
     await ss._spider_closed(spider)
 
     assert saving_calls == [{"key": "value"}]
+
+
+def test_failed_state_serialization_preserves_previous_state(tmp_path: Path) -> None:
+    spider = Spider(name="default")
+    ss = SpiderState(str(tmp_path))
+
+    spider.state = {"last_page": 250}
+    ss._persist_state(spider)
+
+    spider.state = {"last_page": 500, "lock": Lock()}
+    with pytest.raises(TypeError, match="cannot pickle"):
+        ss._persist_state(spider)
+
+    ss._load_state(spider)
+    assert spider.state == {"last_page": 250}

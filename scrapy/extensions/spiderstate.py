@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import os
 import pickle
 import warnings
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Self
 
 from scrapy import Spider, signals
@@ -40,9 +42,19 @@ class SpiderState:
             spider.state = {}
 
     def _persist_state(self, spider: Spider) -> None:
-        with Path(self.statefn).open("wb") as f:
-            assert hasattr(spider, "state")
-            pickle.dump(spider.state, f, protocol=4)
+        state_path = Path(self.statefn)
+        temp_path: Path | None = None
+        try:
+            with NamedTemporaryFile(
+                mode="wb", dir=state_path.parent, prefix=f".{state_path.name}.", delete=False
+            ) as f:
+                temp_path = Path(f.name)
+                assert hasattr(spider, "state")
+                pickle.dump(spider.state, f, protocol=4)
+            os.replace(temp_path, state_path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
     async def _spider_opened(self, spider: Spider) -> None:
         self._load_state(spider)
